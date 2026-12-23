@@ -35,37 +35,42 @@ module Hnsw
 
     # Zero-allocation reusable binary min-heap keyed by `Candidate#dist` (smallest on top).
     private class MinHeap
-      @data : Array(Candidate)
+      @buf : Pointer(Candidate)
+      @size : Int32
+      @cap : Int32
 
       def initialize(initial_capacity : Int32 = 64)
-        @data = Array(Candidate).new(initial_capacity)
+        @cap = Math.max(16, initial_capacity)
+        @buf = Pointer(Candidate).malloc(@cap)
+        @size = 0
       end
 
       @[AlwaysInline]
       def clear : Nil
-        @data.clear
+        @size = 0
       end
 
       @[AlwaysInline]
       def size : Int32
-        @data.size
+        @size
       end
 
       @[AlwaysInline]
       def empty? : Bool
-        @data.empty?
+        @size == 0
       end
 
       @[AlwaysInline]
       def peek : Candidate
-        @data.to_unsafe[0]
+        @buf[0]
       end
 
       @[AlwaysInline]
       def push(item : Candidate) : Nil
-        @data << item
-        ptr = @data.to_unsafe
-        idx = @data.size - 1
+        idx = @size
+        grow if idx >= @cap
+        @size = idx + 1
+        ptr = @buf
         d = item.dist
         while idx > 0
           parent = (idx - 1) >> 1
@@ -82,11 +87,12 @@ module Hnsw
 
       @[AlwaysInline]
       def pop : Candidate
-        ptr = @data.to_unsafe
+        ptr = @buf
         top = ptr[0]
-        last = @data.pop
-        n = @data.size
+        n = @size - 1
+        @size = n
         if n > 0
+          last = ptr[n]
           d = last.dist
           idx = 0
           half = n >> 1
@@ -113,41 +119,58 @@ module Hnsw
         end
         top
       end
+
+      @[NoInline]
+      private def grow : Nil
+        new_cap = @cap << 1
+        @buf = @buf.realloc(new_cap)
+        @cap = new_cap
+      end
     end
 
     # Zero-allocation reusable binary max-heap keyed by `Candidate#dist` (largest on top).
     private class MaxHeap
-      @data : Array(Candidate)
+      @buf : Pointer(Candidate)
+      @size : Int32
+      @cap : Int32
 
       def initialize(initial_capacity : Int32 = 64)
-        @data = Array(Candidate).new(initial_capacity)
+        @cap = Math.max(16, initial_capacity)
+        @buf = Pointer(Candidate).malloc(@cap)
+        @size = 0
       end
 
       @[AlwaysInline]
       def clear : Nil
-        @data.clear
+        @size = 0
       end
 
       @[AlwaysInline]
       def size : Int32
-        @data.size
+        @size
       end
 
       @[AlwaysInline]
       def empty? : Bool
-        @data.empty?
+        @size == 0
       end
 
       @[AlwaysInline]
       def peek : Candidate
-        @data.to_unsafe[0]
+        @buf[0]
+      end
+
+      @[AlwaysInline]
+      def ensure_capacity(needed : Int32) : Nil
+        grow_to(needed) if needed > @cap
       end
 
       @[AlwaysInline]
       def push(item : Candidate) : Nil
-        @data << item
-        ptr = @data.to_unsafe
-        idx = @data.size - 1
+        idx = @size
+        grow_to(idx + 1) if idx >= @cap
+        @size = idx + 1
+        ptr = @buf
         d = item.dist
         while idx > 0
           parent = (idx - 1) >> 1
@@ -164,15 +187,13 @@ module Hnsw
 
       @[AlwaysInline]
       def replace_top(item : Candidate) : Nil
-        ptr = @data.to_unsafe
-        n = @data.size
-        sift_down_item(ptr, item, 0, n)
+        sift_down_item(@buf, item, 0, @size)
       end
 
       # In-place heapsort of the max-heap into ascending `dist` order (zero allocations).
       def sort_ascending_in_place : Slice(Candidate)
-        n = @data.size
-        ptr = @data.to_unsafe
+        n = @size
+        ptr = @buf
         i = n - 1
         while i > 0
           top = ptr[0]
@@ -209,6 +230,14 @@ module Hnsw
         end
         ptr[idx] = item
       end
+
+      @[NoInline]
+      private def grow_to(needed : Int32) : Nil
+        new_cap = @cap << 1
+        new_cap = needed if new_cap < needed
+        @buf = @buf.realloc(new_cap)
+        @cap = new_cap
+      end
     end
 
     # Per-search-call scratch state pooled across concurrent reader fibers
@@ -220,6 +249,8 @@ module Hnsw
       getter res_heap : MaxHeap
       getter query_buf : Pointer(Float32)
       getter query_dim : Int32
+      getter unvis_buf : Pointer(Int32)
+      getter unvis_cap : Int32
       @visited_epoch : UInt16 = 0_u16
 
       def initialize(init_heap_cap : Int32 = 64)
@@ -229,10 +260,12 @@ module Hnsw
         @res_heap = MaxHeap.new(init_heap_cap)
         @query_buf = Pointer(Float32).null
         @query_dim = 0
+        @unvis_cap = 64
+        @unvis_buf = Pointer(Int32).malloc(@unvis_cap)
       end
 
       @[AlwaysInline]
-      def ensure_capacity(node_count : Int32, dim : Int32) : Nil
+      def ensure_capacity(node_count : Int32, dim : Int32, max_deg : Int32 = 64) : Nil
         if node_count > @visited_cap
           new_cap = @visited_cap == 0 ? Math.max(256, node_count) : Math.max(@visited_cap * 2, node_count)
           if @visited.null?
@@ -246,6 +279,10 @@ module Hnsw
         if dim > @query_dim
           @query_buf = @query_buf.null? ? Pointer(Float32).malloc(dim) : @query_buf.realloc(dim)
           @query_dim = dim
+        end
+        if max_deg > @unvis_cap
+          @unvis_buf = @unvis_buf.realloc(max_deg)
+          @unvis_cap = max_deg
         end
       end
 
@@ -269,7 +306,8 @@ module Hnsw
 
     @lock = Sync::RWLock.new
     @pool_mutex = Sync::Mutex.new
-    @scratch_pool : Array(SearchScratch)
+    @scratch_slots : Array(SearchScratch)
+    @scratch_free_mask : Atomic(UInt64)
     @write_scratch : SearchScratch
 
     @dim : Int32 = 0
@@ -290,9 +328,14 @@ module Hnsw
     @upper_neighbors : Array(Array(Array(Int32))?)
 
     # Writer-only scratch buffers (guarded by `@lock.write`).
-    @selected_buf : Array(Candidate)
-    @pruned_buf : Array(Candidate)
-    @shrink_buf : Array(Candidate)
+    @selected_buf : Pointer(Candidate)
+    @selected_cap : Int32
+    @selected_len : Int32 = 0
+    @sel_vecs : Pointer(Pointer(Float32))
+    @pruned_buf : Pointer(Candidate)
+    @pruned_cap : Int32
+    @shrink_buf : Pointer(Candidate)
+    @shrink_cap : Int32
 
     @entry_point : Int32 = -1
     @max_level : Int32 = -1
@@ -320,10 +363,15 @@ module Hnsw
 
       init_cap = Math.max(@ef_construction, @ef_search) + 16
       @write_scratch = SearchScratch.new(init_cap)
-      @scratch_pool = [SearchScratch.new(init_cap)]
-      @selected_buf = Array(Candidate).new(@m_max0 + 1)
-      @pruned_buf = Array(Candidate).new(@ef_construction + 1)
-      @shrink_buf = Array(Candidate).new(@m_max0 + 1)
+      @scratch_slots = [SearchScratch.new(init_cap)]
+      @scratch_free_mask = Atomic(UInt64).new(1_u64)
+      @selected_cap = @m_max0 + 4
+      @selected_buf = Pointer(Candidate).malloc(@selected_cap)
+      @sel_vecs = Pointer(Pointer(Float32)).malloc(@selected_cap)
+      @pruned_cap = Math.max(@ef_construction, @m_max0) + 4
+      @pruned_buf = Pointer(Candidate).malloc(@pruned_cap)
+      @shrink_cap = @m_max0 + 4
+      @shrink_buf = Pointer(Candidate).malloc(@shrink_cap)
     end
 
     # Number of active (non-deleted) vectors currently indexed.
@@ -421,9 +469,9 @@ module Hnsw
           raise ArgumentError.new("Query dimension mismatch: expected #{dim}, got #{query.size}")
         end
 
-        scratch = acquire_scratch
+        scratch, slot_idx = acquire_scratch
         begin
-          scratch.ensure_capacity(@node_ids.size, dim)
+          scratch.ensure_capacity(@node_ids.size, dim, @l0_stride)
           qptr = if @metric.cosine?
                    copy_normalized(query.to_unsafe, scratch.query_buf, dim)
                    scratch.query_buf
@@ -465,7 +513,7 @@ module Hnsw
           end
           results
         ensure
-          release_scratch(scratch)
+          release_scratch(slot_idx)
         end
       end
     end
@@ -489,9 +537,9 @@ module Hnsw
           raise ArgumentError.new("Query dimension mismatch: expected #{dim}, got #{query.size}")
         end
 
-        scratch = acquire_scratch
+        scratch, slot_idx = acquire_scratch
         begin
-          scratch.ensure_capacity(@node_ids.size, dim)
+          scratch.ensure_capacity(@node_ids.size, dim, @l0_stride)
           qptr = if @metric.cosine?
                    copy_normalized(query.to_unsafe, scratch.query_buf, dim)
                    scratch.query_buf
@@ -525,7 +573,7 @@ module Hnsw
           end
           results
         ensure
-          release_scratch(scratch)
+          release_scratch(slot_idx)
         end
       end
     end
@@ -770,17 +818,41 @@ module Hnsw
     # ------------------------------------------------------------------
 
     @[AlwaysInline]
-    private def acquire_scratch : SearchScratch
+    private def acquire_scratch : {SearchScratch, Int32}
+      loop do
+        mask = @scratch_free_mask.get(:acquire)
+        break if mask == 0_u64
+        bit = mask & (0_u64 &- mask)
+        idx = bit.trailing_zeros_count.to_i32
+        _, ok = @scratch_free_mask.compare_and_set(mask, mask ^ bit, :acquire_release, :relaxed)
+        return {@scratch_slots.to_unsafe[idx], idx} if ok
+      end
+      acquire_scratch_slow
+    end
+
+    @[NoInline]
+    private def acquire_scratch_slow : {SearchScratch, Int32}
       @pool_mutex.synchronize do
-        @scratch_pool.pop? || SearchScratch.new(Math.max(@ef_construction, @ef_search) + 16)
+        mask = @scratch_free_mask.get(:acquire)
+        if mask != 0_u64
+          bit = mask & (0_u64 &- mask)
+          idx = bit.trailing_zeros_count.to_i32
+          _, ok = @scratch_free_mask.compare_and_set(mask, mask ^ bit, :acquire_release, :relaxed)
+          return {@scratch_slots.to_unsafe[idx], idx} if ok
+        end
+        s = SearchScratch.new(Math.max(@ef_construction, @ef_search) + 16)
+        if @scratch_slots.size < 64
+          idx = @scratch_slots.size
+          @scratch_slots << s
+          return {s, idx}
+        end
+        {s, -1}
       end
     end
 
     @[AlwaysInline]
-    private def release_scratch(scratch : SearchScratch) : Nil
-      @pool_mutex.synchronize do
-        @scratch_pool << scratch if @scratch_pool.size < 32
-      end
+    private def release_scratch(slot_idx : Int32) : Nil
+      @scratch_free_mask.or(1_u64 << slot_idx, :release) if slot_idx >= 0
     end
 
     @[AlwaysInline]
@@ -853,7 +925,7 @@ module Hnsw
 
       new_node = @node_ids.size
       ensure_node_capacity(new_node + 1, dim)
-      @write_scratch.ensure_capacity(new_node + 1, dim)
+      @write_scratch.ensure_capacity(new_node + 1, dim, @l0_stride)
       node_level = sample_level
 
       @node_ids << id
@@ -902,9 +974,10 @@ module Hnsw
           curr_dist = candidates[0].dist
         end
 
-        select_neighbors_heuristic_into(candidates, @m, @selected_buf)
-        sel_count = @selected_buf.size
-        sel_copy = Array(Int32).new(sel_count) { |i| @selected_buf.to_unsafe[i].node }
+        select_neighbors_heuristic_into(candidates, @m)
+        sel_count = @selected_len
+        sel_ptr = @selected_buf
+        sel_copy = Array(Int32).new(sel_count) { |i| sel_ptr[i].node }
         @upper_neighbors[new_node].not_nil![lc - 1] = sel_copy
 
         s_idx = 0
@@ -923,10 +996,10 @@ module Hnsw
 
       # Level 0: flat contiguous neighbor table + cached distances (zero heap allocations).
       candidates0 = search_layer_l0(qptr, curr, curr_dist, @ef_construction, @write_scratch)
-      select_neighbors_heuristic_into(candidates0, @m, @selected_buf)
+      select_neighbors_heuristic_into(candidates0, @m)
 
-      sel0_count = @selected_buf.size
-      sel0_ptr = @selected_buf.to_unsafe
+      sel0_count = @selected_len
+      sel0_ptr = @selected_buf
       new_base = new_node.to_i64 * @l0_stride
       new_l0_dst = @l0_neighbors + new_base
       new_l0_dist_dst = @l0_dists + new_base
@@ -985,25 +1058,54 @@ module Hnsw
 
     @[AlwaysInline]
     private def copy_normalized(src : Pointer(Float32), dst : Pointer(Float32), n : Int32) : Nil
-      norm_sq = VectorDistance.dot_product_f32_ptr(src, src, n).to_f64
+      norm_sq = VectorDistance.norm_sq_f32_ptr(src, n).to_f64
       if norm_sq <= 0.0
         dst.clear(n)
         return
       end
       inv = (1.0 / Math.sqrt(norm_sq)).to_f32
       i = 0
-      limit = n & ~7
-      while i < limit
-        dst[i] = src[i] * inv
-        dst[i + 1] = src[i + 1] * inv
-        dst[i + 2] = src[i + 2] * inv
-        dst[i + 3] = src[i + 3] * inv
-        dst[i + 4] = src[i + 4] * inv
-        dst[i + 5] = src[i + 5] * inv
-        dst[i + 6] = src[i + 6] * inv
-        dst[i + 7] = src[i + 7] * inv
-        i += 8
-      end
+      {% if flag?(:aarch64) %}
+        limit16 = n & ~15
+        if limit16 > 0
+          iters = (limit16 >> 4).to_u64
+          inv_bits = inv.unsafe_as(UInt32)
+          asm(
+            "dup v4.4s, ${0:w}\n" \
+            "mov x9, $1\n" \
+            "mov x10, $2\n" \
+            "mov x11, $3\n" \
+            "1:\n" \
+            "ldp q0, q1, [x9], #32\n" \
+            "ldp q2, q3, [x9], #32\n" \
+            "subs x11, x11, #1\n" \
+            "fmul v0.4s, v0.4s, v4.4s\n" \
+            "fmul v1.4s, v1.4s, v4.4s\n" \
+            "fmul v2.4s, v2.4s, v4.4s\n" \
+            "fmul v3.4s, v3.4s, v4.4s\n" \
+            "stp q0, q1, [x10], #32\n" \
+            "stp q2, q3, [x10], #32\n" \
+            "b.ne 1b\n"
+                  :
+: "r"(inv_bits), "r"(src), "r"(dst), "r"(iters)
+                  : "x9", "x10", "x11", "v0", "v1", "v2", "v3", "v4", "cc", "memory"
+          )
+          i = limit16
+        end
+      {% else %}
+        limit = n & ~7
+        while i < limit
+          dst[i] = src[i] * inv
+          dst[i + 1] = src[i + 1] * inv
+          dst[i + 2] = src[i + 2] * inv
+          dst[i + 3] = src[i + 3] * inv
+          dst[i + 4] = src[i + 4] * inv
+          dst[i + 5] = src[i + 5] * inv
+          dst[i + 6] = src[i + 6] * inv
+          dst[i + 7] = src[i + 7] * inv
+          i += 8
+        end
+      {% end %}
       while i < n
         dst[i] = src[i] * inv
         i += 1
@@ -1046,26 +1148,143 @@ module Hnsw
       upper_idx = level - 1
       vec_buf = @vec_buf
       dim = @dim
+      upper_ptr = @upper_neighbors.to_unsafe
 
-      loop do
-        improved = false
-        edges = @upper_neighbors.to_unsafe[curr].not_nil!.to_unsafe[upper_idx]
-        eptr = edges.to_unsafe
-        ecnt = edges.size
-        i = 0
-        while i < ecnt
-          nb = eptr[i]
-          d = distance_ptrs(qptr, vec_buf + nb.to_i64 * dim, dim)
-          if d < curr_dist
-            curr = nb
-            curr_dist = d
-            improved = true
+      case @metric
+      when VectorDistance::Metric::Cosine
+        best_dot = 1.0_f32 - curr_dist
+        loop do
+          improved = false
+          edges = upper_ptr[curr].not_nil!.to_unsafe[upper_idx]
+          eptr = edges.to_unsafe
+          ecnt = edges.size
+          i = 0
+          limit4 = ecnt & ~3
+          while i < limit4
+            n0 = eptr[i]
+            n1 = eptr[i + 1]
+            n2 = eptr[i + 2]
+            n3 = eptr[i + 3]
+            s0, s1, s2, s3 = VectorDistance.dot_product_f32_ptr_x4(
+              qptr,
+              vec_buf + n0.to_i64 * dim,
+              vec_buf + n1.to_i64 * dim,
+              vec_buf + n2.to_i64 * dim,
+              vec_buf + n3.to_i64 * dim,
+              dim,
+            )
+            if s0 > best_dot
+              best_dot = s0
+              curr = n0
+              improved = true
+            end
+            if s1 > best_dot
+              best_dot = s1
+              curr = n1
+              improved = true
+            end
+            if s2 > best_dot
+              best_dot = s2
+              curr = n2
+              improved = true
+            end
+            if s3 > best_dot
+              best_dot = s3
+              curr = n3
+              improved = true
+            end
+            i += 4
           end
-          i += 1
+          while i < ecnt
+            nb = eptr[i]
+            s = VectorDistance.dot_product_f32_ptr(qptr, vec_buf + nb.to_i64 * dim, dim)
+            if s > best_dot
+              best_dot = s
+              curr = nb
+              improved = true
+            end
+            i += 1
+          end
+          break unless improved
         end
-        break unless improved
+        {curr, 1.0_f32 - best_dot}
+      when VectorDistance::Metric::L2
+        loop do
+          improved = false
+          edges = upper_ptr[curr].not_nil!.to_unsafe[upper_idx]
+          eptr = edges.to_unsafe
+          ecnt = edges.size
+          i = 0
+          limit4 = ecnt & ~3
+          while i < limit4
+            n0 = eptr[i]
+            n1 = eptr[i + 1]
+            n2 = eptr[i + 2]
+            n3 = eptr[i + 3]
+            d0, d1, d2, d3 = VectorDistance.l2_squared_f32_ptr_x4(
+              qptr,
+              vec_buf + n0.to_i64 * dim,
+              vec_buf + n1.to_i64 * dim,
+              vec_buf + n2.to_i64 * dim,
+              vec_buf + n3.to_i64 * dim,
+              dim,
+            )
+            if d0 < curr_dist
+              curr_dist = d0
+              curr = n0
+              improved = true
+            end
+            if d1 < curr_dist
+              curr_dist = d1
+              curr = n1
+              improved = true
+            end
+            if d2 < curr_dist
+              curr_dist = d2
+              curr = n2
+              improved = true
+            end
+            if d3 < curr_dist
+              curr_dist = d3
+              curr = n3
+              improved = true
+            end
+            i += 4
+          end
+          while i < ecnt
+            nb = eptr[i]
+            d = VectorDistance.l2_squared_f32_ptr(qptr, vec_buf + nb.to_i64 * dim, dim)
+            if d < curr_dist
+              curr_dist = d
+              curr = nb
+              improved = true
+            end
+            i += 1
+          end
+          break unless improved
+        end
+        {curr, curr_dist}
+      else
+        loop do
+          improved = false
+          edges = upper_ptr[curr].not_nil!.to_unsafe[upper_idx]
+          eptr = edges.to_unsafe
+          ecnt = edges.size
+          i = 0
+          while i < ecnt
+            nb = eptr[i]
+            d = distance_ptrs(qptr, vec_buf + nb.to_i64 * dim, dim)
+            if d < curr_dist
+              curr = nb
+              curr_dist = d
+              improved = true
+            end
+            i += 1
+          end
+          break unless improved
+        end
+        {curr, curr_dist}
       end
-      {curr, curr_dist}
     end
 
     private def search_layer_upper(
@@ -1161,11 +1380,11 @@ module Hnsw
     ) : Slice(Candidate)
       case @metric
       when VectorDistance::Metric::Cosine
-        search_layer_l0_impl(qptr, entry, entry_dist, ef, scratch) { |a, b, n| 1.0_f32 - VectorDistance.dot_product_f32_ptr(a, b, n) }
+        search_layer_l0_cosine(qptr, entry, entry_dist, ef, scratch)
       when VectorDistance::Metric::L2
-        search_layer_l0_impl(qptr, entry, entry_dist, ef, scratch) { |a, b, n| VectorDistance.l2_squared_f32_ptr(a, b, n) }
+        search_layer_l0_l2(qptr, entry, entry_dist, ef, scratch)
       when VectorDistance::Metric::DotProduct
-        search_layer_l0_impl(qptr, entry, entry_dist, ef, scratch) { |a, b, n| -VectorDistance.dot_product_f32_ptr(a, b, n) }
+        search_layer_l0_dot(qptr, entry, entry_dist, ef, scratch)
       when VectorDistance::Metric::L1
         search_layer_l0_impl(qptr, entry, entry_dist, ef, scratch) { |a, b, n| VectorDistance.l1_distance_f32_ptr(a, b, n) }
       when VectorDistance::Metric::Hamming
@@ -1173,6 +1392,453 @@ module Hnsw
       else
         search_layer_l0_impl(qptr, entry, entry_dist, ef, scratch) { |a, b, n| VectorDistance.chebyshev_distance_f32_ptr(a, b, n) }
       end
+    end
+
+    # Batched 4-way NEON level-0 search for Cosine (operates directly on raw dot product
+    # `dot > min_dot` to skip `1.0 - dot` and heap work for rejected neighbors).
+    private def search_layer_l0_cosine(
+      qptr : Pointer(Float32),
+      entry : Int32,
+      entry_dist : Float32,
+      ef : Int32,
+      scratch : SearchScratch,
+    ) : Slice(Candidate)
+      epoch = scratch.next_epoch(@node_ids.size)
+      vis = scratch.visited
+      vis[entry] = epoch
+
+      entry_cand = Candidate.new(entry_dist, entry)
+      candidates = scratch.cand_heap
+      results = scratch.res_heap
+      results.ensure_capacity(ef)
+      candidates.clear
+      results.clear
+      candidates.push(entry_cand)
+      results.push(entry_cand)
+
+      vec_buf = @vec_buf
+      dim = @dim
+      l0_ptr = @l0_neighbors
+      l0_cnt = @l0_counts
+      stride = @l0_stride
+      unvis = scratch.unvis_buf
+
+      worst_dist = ef > 1 ? Float32::INFINITY : entry_dist
+      min_dot = ef > 1 ? -Float32::INFINITY : (1.0_f32 - entry_dist)
+
+      while !candidates.empty?
+        c = candidates.pop
+        break if c.dist > worst_dist
+
+        c_node = c.node
+        ecnt = l0_cnt[c_node]
+        eptr = l0_ptr + c_node.to_i64 * stride
+
+        ucnt = 0
+        i = 0
+        while i < ecnt
+          nb = eptr[i]
+          i += 1
+          if vis[nb] != epoch
+            vis[nb] = epoch
+            unvis[ucnt] = nb
+            ucnt += 1
+          end
+        end
+
+        ui = 0
+        ulimit4 = ucnt & ~3
+        while ui < ulimit4
+          n0 = unvis[ui]
+          n1 = unvis[ui + 1]
+          n2 = unvis[ui + 2]
+          n3 = unvis[ui + 3]
+          s0, s1, s2, s3 = VectorDistance.dot_product_f32_ptr_x4(
+            qptr,
+            vec_buf + n0.to_i64 * dim,
+            vec_buf + n1.to_i64 * dim,
+            vec_buf + n2.to_i64 * dim,
+            vec_buf + n3.to_i64 * dim,
+            dim,
+          )
+          if s0 > min_dot
+            d0 = 1.0_f32 - s0
+            cand = Candidate.new(d0, n0)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = 1.0_f32 - worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = 1.0_f32 - worst_dist
+            end
+          end
+          if s1 > min_dot
+            d1 = 1.0_f32 - s1
+            cand = Candidate.new(d1, n1)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = 1.0_f32 - worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = 1.0_f32 - worst_dist
+            end
+          end
+          if s2 > min_dot
+            d2 = 1.0_f32 - s2
+            cand = Candidate.new(d2, n2)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = 1.0_f32 - worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = 1.0_f32 - worst_dist
+            end
+          end
+          if s3 > min_dot
+            d3 = 1.0_f32 - s3
+            cand = Candidate.new(d3, n3)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = 1.0_f32 - worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = 1.0_f32 - worst_dist
+            end
+          end
+          ui += 4
+        end
+
+        while ui < ucnt
+          nb = unvis[ui]
+          ui += 1
+          s = VectorDistance.dot_product_f32_ptr(qptr, vec_buf + nb.to_i64 * dim, dim)
+          if s > min_dot
+            d = 1.0_f32 - s
+            cand = Candidate.new(d, nb)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = 1.0_f32 - worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = 1.0_f32 - worst_dist
+            end
+          end
+        end
+      end
+
+      results.sort_ascending_in_place
+    end
+
+    # Batched 4-way NEON level-0 search for L2 squared distance.
+    private def search_layer_l0_l2(
+      qptr : Pointer(Float32),
+      entry : Int32,
+      entry_dist : Float32,
+      ef : Int32,
+      scratch : SearchScratch,
+    ) : Slice(Candidate)
+      epoch = scratch.next_epoch(@node_ids.size)
+      vis = scratch.visited
+      vis[entry] = epoch
+
+      entry_cand = Candidate.new(entry_dist, entry)
+      candidates = scratch.cand_heap
+      results = scratch.res_heap
+      results.ensure_capacity(ef)
+      candidates.clear
+      results.clear
+      candidates.push(entry_cand)
+      results.push(entry_cand)
+
+      vec_buf = @vec_buf
+      dim = @dim
+      l0_ptr = @l0_neighbors
+      l0_cnt = @l0_counts
+      stride = @l0_stride
+      unvis = scratch.unvis_buf
+
+      worst_dist = ef > 1 ? Float32::INFINITY : entry_dist
+
+      while !candidates.empty?
+        c = candidates.pop
+        break if c.dist > worst_dist
+
+        c_node = c.node
+        ecnt = l0_cnt[c_node]
+        eptr = l0_ptr + c_node.to_i64 * stride
+
+        ucnt = 0
+        i = 0
+        while i < ecnt
+          nb = eptr[i]
+          i += 1
+          if vis[nb] != epoch
+            vis[nb] = epoch
+            unvis[ucnt] = nb
+            ucnt += 1
+          end
+        end
+
+        ui = 0
+        ulimit4 = ucnt & ~3
+        while ui < ulimit4
+          n0 = unvis[ui]
+          n1 = unvis[ui + 1]
+          n2 = unvis[ui + 2]
+          n3 = unvis[ui + 3]
+          d0, d1, d2, d3 = VectorDistance.l2_squared_f32_ptr_x4(
+            qptr,
+            vec_buf + n0.to_i64 * dim,
+            vec_buf + n1.to_i64 * dim,
+            vec_buf + n2.to_i64 * dim,
+            vec_buf + n3.to_i64 * dim,
+            dim,
+          )
+          if d0 < worst_dist
+            cand = Candidate.new(d0, n0)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              worst_dist = results.peek.dist if results.size == ef
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+            end
+          end
+          if d1 < worst_dist
+            cand = Candidate.new(d1, n1)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              worst_dist = results.peek.dist if results.size == ef
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+            end
+          end
+          if d2 < worst_dist
+            cand = Candidate.new(d2, n2)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              worst_dist = results.peek.dist if results.size == ef
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+            end
+          end
+          if d3 < worst_dist
+            cand = Candidate.new(d3, n3)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              worst_dist = results.peek.dist if results.size == ef
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+            end
+          end
+          ui += 4
+        end
+
+        while ui < ucnt
+          nb = unvis[ui]
+          ui += 1
+          d = VectorDistance.l2_squared_f32_ptr(qptr, vec_buf + nb.to_i64 * dim, dim)
+          if d < worst_dist
+            cand = Candidate.new(d, nb)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              worst_dist = results.peek.dist if results.size == ef
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+            end
+          end
+        end
+      end
+
+      results.sort_ascending_in_place
+    end
+
+    # Batched 4-way NEON level-0 search for DotProduct (`dist = -dot`).
+    private def search_layer_l0_dot(
+      qptr : Pointer(Float32),
+      entry : Int32,
+      entry_dist : Float32,
+      ef : Int32,
+      scratch : SearchScratch,
+    ) : Slice(Candidate)
+      epoch = scratch.next_epoch(@node_ids.size)
+      vis = scratch.visited
+      vis[entry] = epoch
+
+      entry_cand = Candidate.new(entry_dist, entry)
+      candidates = scratch.cand_heap
+      results = scratch.res_heap
+      results.ensure_capacity(ef)
+      candidates.clear
+      results.clear
+      candidates.push(entry_cand)
+      results.push(entry_cand)
+
+      vec_buf = @vec_buf
+      dim = @dim
+      l0_ptr = @l0_neighbors
+      l0_cnt = @l0_counts
+      stride = @l0_stride
+      unvis = scratch.unvis_buf
+
+      worst_dist = ef > 1 ? Float32::INFINITY : entry_dist
+      min_dot = ef > 1 ? -Float32::INFINITY : -entry_dist
+
+      while !candidates.empty?
+        c = candidates.pop
+        break if c.dist > worst_dist
+
+        c_node = c.node
+        ecnt = l0_cnt[c_node]
+        eptr = l0_ptr + c_node.to_i64 * stride
+
+        ucnt = 0
+        i = 0
+        while i < ecnt
+          nb = eptr[i]
+          i += 1
+          if vis[nb] != epoch
+            vis[nb] = epoch
+            unvis[ucnt] = nb
+            ucnt += 1
+          end
+        end
+
+        ui = 0
+        ulimit4 = ucnt & ~3
+        while ui < ulimit4
+          n0 = unvis[ui]
+          n1 = unvis[ui + 1]
+          n2 = unvis[ui + 2]
+          n3 = unvis[ui + 3]
+          s0, s1, s2, s3 = VectorDistance.dot_product_f32_ptr_x4(
+            qptr,
+            vec_buf + n0.to_i64 * dim,
+            vec_buf + n1.to_i64 * dim,
+            vec_buf + n2.to_i64 * dim,
+            vec_buf + n3.to_i64 * dim,
+            dim,
+          )
+          if s0 > min_dot
+            cand = Candidate.new(-s0, n0)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = -worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = -worst_dist
+            end
+          end
+          if s1 > min_dot
+            cand = Candidate.new(-s1, n1)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = -worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = -worst_dist
+            end
+          end
+          if s2 > min_dot
+            cand = Candidate.new(-s2, n2)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = -worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = -worst_dist
+            end
+          end
+          if s3 > min_dot
+            cand = Candidate.new(-s3, n3)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = -worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = -worst_dist
+            end
+          end
+          ui += 4
+        end
+
+        while ui < ucnt
+          nb = unvis[ui]
+          ui += 1
+          s = VectorDistance.dot_product_f32_ptr(qptr, vec_buf + nb.to_i64 * dim, dim)
+          if s > min_dot
+            cand = Candidate.new(-s, nb)
+            candidates.push(cand)
+            if results.size < ef
+              results.push(cand)
+              if results.size == ef
+                worst_dist = results.peek.dist
+                min_dot = -worst_dist
+              end
+            else
+              results.replace_top(cand)
+              worst_dist = results.peek.dist
+              min_dot = -worst_dist
+            end
+          end
+        end
+      end
+
+      results.sort_ascending_in_place
     end
 
     @[AlwaysInline]
@@ -1305,57 +1971,125 @@ module Hnsw
     end
 
     # Algorithm 4 (SELECT-NEIGHBORS-HEURISTIC) with `keepPrunedConnections = true`
-    # writing `{dist, node}` directly into `selected` (zero heap allocations).
+    # writing `{dist, node}` directly into `@selected_buf` (zero heap allocations).
     private def select_neighbors_heuristic_into(
       sorted_candidates : Slice(Candidate),
       max_m : Int32,
-      selected : Array(Candidate),
     ) : Nil
-      selected.clear
       c_len = sorted_candidates.size
       cptr = sorted_candidates.to_unsafe
 
+      if max_m > @selected_cap
+        @selected_cap = max_m + 4
+        @selected_buf = @selected_buf.realloc(@selected_cap)
+        @sel_vecs = @sel_vecs.realloc(@selected_cap)
+      end
+      if c_len > @pruned_cap
+        @pruned_cap = c_len + 4
+        @pruned_buf = @pruned_buf.realloc(@pruned_cap)
+      end
+
+      sel_buf = @selected_buf
       if c_len <= max_m
-        i = 0
-        while i < c_len
-          selected << cptr[i]
-          i += 1
-        end
+        sel_buf.copy_from(cptr, c_len)
+        @selected_len = c_len
         return
       end
 
       case @metric
       when VectorDistance::Metric::Cosine
-        select_heuristic_impl(cptr, c_len, max_m, selected) { |a, b, n| 1.0_f32 - VectorDistance.dot_product_f32_ptr(a, b, n) }
+        select_heuristic_cosine(cptr, c_len, max_m)
       when VectorDistance::Metric::L2
-        select_heuristic_impl(cptr, c_len, max_m, selected) { |a, b, n| VectorDistance.l2_squared_f32_ptr(a, b, n) }
+        select_heuristic_l2(cptr, c_len, max_m)
       when VectorDistance::Metric::DotProduct
-        select_heuristic_impl(cptr, c_len, max_m, selected) { |a, b, n| -VectorDistance.dot_product_f32_ptr(a, b, n) }
+        select_heuristic_dot(cptr, c_len, max_m)
       when VectorDistance::Metric::L1
-        select_heuristic_impl(cptr, c_len, max_m, selected) { |a, b, n| VectorDistance.l1_distance_f32_ptr(a, b, n) }
+        select_heuristic_impl(cptr, c_len, max_m) { |a, b, n| VectorDistance.l1_distance_f32_ptr(a, b, n) }
       when VectorDistance::Metric::Hamming
-        select_heuristic_impl(cptr, c_len, max_m, selected) { |a, b, n| VectorDistance.hamming_distance_f32_ptr(a, b, n) }
+        select_heuristic_impl(cptr, c_len, max_m) { |a, b, n| VectorDistance.hamming_distance_f32_ptr(a, b, n) }
       else
-        select_heuristic_impl(cptr, c_len, max_m, selected) { |a, b, n| VectorDistance.chebyshev_distance_f32_ptr(a, b, n) }
+        select_heuristic_impl(cptr, c_len, max_m) { |a, b, n| VectorDistance.chebyshev_distance_f32_ptr(a, b, n) }
       end
     end
 
-    @[AlwaysInline]
-    private def select_heuristic_impl(
+    private def select_heuristic_cosine(
       cptr : Pointer(Candidate),
       c_len : Int32,
       max_m : Int32,
-      selected : Array(Candidate),
-      & : Pointer(Float32), Pointer(Float32), Int32 -> Float32
     ) : Nil
       vec_buf = @vec_buf
       dim = @dim
+      sel_buf = @selected_buf
+      sel_vecs = @sel_vecs
       pruned = @pruned_buf
-      pruned.clear
+      sel_len = 0
+      plen = 0
 
       ci = 0
-      while ci < c_len
-        break if selected.size >= max_m
+      while ci < c_len && sel_len < max_m
+        cand = cptr[ci]
+        ci += 1
+
+        min_dot = 1.0_f32 - cand.dist
+        cand_vec = vec_buf + cand.node.to_i64 * dim
+
+        good = true
+        si = 0
+        slimit4 = sel_len & ~3
+        while si < slimit4
+          s0, s1, s2, s3 = VectorDistance.dot_product_f32_ptr_x4(
+            cand_vec, sel_vecs[si], sel_vecs[si + 1], sel_vecs[si + 2], sel_vecs[si + 3], dim
+          )
+          if s0 > min_dot || s1 > min_dot || s2 > min_dot || s3 > min_dot
+            good = false
+            break
+          end
+          si += 4
+        end
+        if good
+          while si < sel_len
+            if VectorDistance.dot_product_f32_ptr(cand_vec, sel_vecs[si], dim) > min_dot
+              good = false
+              break
+            end
+            si += 1
+          end
+        end
+
+        if good
+          sel_buf[sel_len] = cand
+          sel_vecs[sel_len] = cand_vec
+          sel_len += 1
+        else
+          pruned[plen] = cand
+          plen += 1
+        end
+      end
+
+      pi = 0
+      while sel_len < max_m && pi < plen
+        sel_buf[sel_len] = pruned[pi]
+        sel_len += 1
+        pi += 1
+      end
+      @selected_len = sel_len
+    end
+
+    private def select_heuristic_l2(
+      cptr : Pointer(Candidate),
+      c_len : Int32,
+      max_m : Int32,
+    ) : Nil
+      vec_buf = @vec_buf
+      dim = @dim
+      sel_buf = @selected_buf
+      sel_vecs = @sel_vecs
+      pruned = @pruned_buf
+      sel_len = 0
+      plen = 0
+
+      ci = 0
+      while ci < c_len && sel_len < max_m
         cand = cptr[ci]
         ci += 1
 
@@ -1363,12 +2097,137 @@ module Hnsw
         cand_vec = vec_buf + cand.node.to_i64 * dim
 
         good = true
-        sel_ptr = selected.to_unsafe
-        sel_len = selected.size
+        si = 0
+        slimit4 = sel_len & ~3
+        while si < slimit4
+          d0, d1, d2, d3 = VectorDistance.l2_squared_f32_ptr_x4(
+            cand_vec, sel_vecs[si], sel_vecs[si + 1], sel_vecs[si + 2], sel_vecs[si + 3], dim
+          )
+          if d0 < cand_dist || d1 < cand_dist || d2 < cand_dist || d3 < cand_dist
+            good = false
+            break
+          end
+          si += 4
+        end
+        if good
+          while si < sel_len
+            if VectorDistance.l2_squared_f32_ptr(cand_vec, sel_vecs[si], dim) < cand_dist
+              good = false
+              break
+            end
+            si += 1
+          end
+        end
+
+        if good
+          sel_buf[sel_len] = cand
+          sel_vecs[sel_len] = cand_vec
+          sel_len += 1
+        else
+          pruned[plen] = cand
+          plen += 1
+        end
+      end
+
+      pi = 0
+      while sel_len < max_m && pi < plen
+        sel_buf[sel_len] = pruned[pi]
+        sel_len += 1
+        pi += 1
+      end
+      @selected_len = sel_len
+    end
+
+    private def select_heuristic_dot(
+      cptr : Pointer(Candidate),
+      c_len : Int32,
+      max_m : Int32,
+    ) : Nil
+      vec_buf = @vec_buf
+      dim = @dim
+      sel_buf = @selected_buf
+      sel_vecs = @sel_vecs
+      pruned = @pruned_buf
+      sel_len = 0
+      plen = 0
+
+      ci = 0
+      while ci < c_len && sel_len < max_m
+        cand = cptr[ci]
+        ci += 1
+
+        min_dot = -cand.dist
+        cand_vec = vec_buf + cand.node.to_i64 * dim
+
+        good = true
+        si = 0
+        slimit4 = sel_len & ~3
+        while si < slimit4
+          s0, s1, s2, s3 = VectorDistance.dot_product_f32_ptr_x4(
+            cand_vec, sel_vecs[si], sel_vecs[si + 1], sel_vecs[si + 2], sel_vecs[si + 3], dim
+          )
+          if s0 > min_dot || s1 > min_dot || s2 > min_dot || s3 > min_dot
+            good = false
+            break
+          end
+          si += 4
+        end
+        if good
+          while si < sel_len
+            if VectorDistance.dot_product_f32_ptr(cand_vec, sel_vecs[si], dim) > min_dot
+              good = false
+              break
+            end
+            si += 1
+          end
+        end
+
+        if good
+          sel_buf[sel_len] = cand
+          sel_vecs[sel_len] = cand_vec
+          sel_len += 1
+        else
+          pruned[plen] = cand
+          plen += 1
+        end
+      end
+
+      pi = 0
+      while sel_len < max_m && pi < plen
+        sel_buf[sel_len] = pruned[pi]
+        sel_len += 1
+        pi += 1
+      end
+      @selected_len = sel_len
+    end
+
+    @[AlwaysInline]
+    private def select_heuristic_impl(
+      cptr : Pointer(Candidate),
+      c_len : Int32,
+      max_m : Int32,
+      & : Pointer(Float32), Pointer(Float32), Int32 -> Float32
+    ) : Nil
+      vec_buf = @vec_buf
+      dim = @dim
+      sel_buf = @selected_buf
+      sel_vecs = @sel_vecs
+      pruned = @pruned_buf
+      sel_len = 0
+      plen = 0
+
+      ci = 0
+      while ci < c_len && sel_len < max_m
+        cand = cptr[ci]
+        ci += 1
+
+        cand_dist = cand.dist
+        cand_vec = vec_buf + cand.node.to_i64 * dim
+
+        good = true
         si = 0
         while si < sel_len
-          sel_node = sel_ptr[si].node
-          if (yield cand_vec, vec_buf + sel_node.to_i64 * dim, dim) < cand_dist
+          if (yield cand_vec, sel_vecs[si], dim) < cand_dist
             good = false
             break
           end
@@ -1376,41 +2235,68 @@ module Hnsw
         end
 
         if good
-          selected << cand
+          sel_buf[sel_len] = cand
+          sel_vecs[sel_len] = cand_vec
+          sel_len += 1
         else
-          pruned << cand
+          pruned[plen] = cand
+          plen += 1
         end
       end
 
       pi = 0
-      plen = pruned.size
-      pptr = pruned.to_unsafe
-      while selected.size < max_m && pi < plen
-        selected << pptr[pi]
+      while sel_len < max_m && pi < plen
+        sel_buf[sel_len] = pruned[pi]
+        sel_len += 1
         pi += 1
       end
+      @selected_len = sel_len
     end
 
     private def shrink_l0_neighbors(node : Int32, new_neighbor : Int32, new_dist : Float32) : Nil
-      buf = @shrink_buf
-      buf.clear
       base = node.to_i64 * @l0_stride
       eptr = @l0_neighbors + base
       dptr = @l0_dists + base
       cnt = @l0_counts[node]
+      total = cnt + 1
+      if total > @shrink_cap
+        @shrink_cap = total + 4
+        @shrink_buf = @shrink_buf.realloc(@shrink_cap)
+      end
+      buf = @shrink_buf
 
       i = 0
       while i < cnt
-        buf << Candidate.new(dptr[i], eptr[i])
+        buf[i] = Candidate.new(dptr[i], eptr[i])
         i += 1
       end
-      buf << Candidate.new(new_dist, new_neighbor)
+      buf[cnt] = Candidate.new(new_dist, new_neighbor)
 
-      insertion_sort_candidates(buf)
-      select_neighbors_heuristic_into(Slice.new(buf.to_unsafe, buf.size), @m_max0, @selected_buf)
+      insertion_sort_candidates(buf, total)
 
-      sel_cnt = @selected_buf.size
-      sel_ptr = @selected_buf.to_unsafe
+      # Exact early-exit optimization for shrinking `max_m + 1 -> max_m` with `keepPrunedConnections = true`:
+      # Whenever ANY already-selected candidate `sel` prunes `last = buf[max_m]` (i.e. `dist(last, sel) < last.dist`),
+      # `last` is guaranteed to be the single dropped edge (either `selected` fills before `last`, or `last` becomes
+      # the final element of `pruned`), so the kept set is identically `buf[0...max_m]`.
+      max_m = @m_max0
+      if total == max_m + 1 && (@metric.cosine? || @metric.l2? || @metric.dot_product?)
+        if shrink_one_fast(buf, max_m)
+          k = 0
+          while k < max_m
+            c = buf[k]
+            eptr[k] = c.node
+            dptr[k] = c.dist
+            k += 1
+          end
+          @l0_counts[node] = max_m
+          return
+        end
+      else
+        select_neighbors_heuristic_into(Slice.new(buf, total), max_m)
+      end
+
+      sel_cnt = @selected_len
+      sel_ptr = @selected_buf
       k = 0
       while k < sel_cnt
         c = sel_ptr[k]
@@ -1421,31 +2307,247 @@ module Hnsw
       @l0_counts[node] = sel_cnt
     end
 
+    # Runs exact Algorithm 4 heuristic for `max_m + 1 -> max_m` with early exit whenever
+    # any selected neighbor proves `last = buf[max_m]` will be dropped.
+    # Returns `true` if `buf[0...max_m]` is the exact kept set; otherwise populates `@selected_buf`.
+    private def shrink_one_fast(cptr : Pointer(Candidate), max_m : Int32) : Bool
+      if max_m > @selected_cap
+        @selected_cap = max_m + 4
+        @selected_buf = @selected_buf.realloc(@selected_cap)
+        @sel_vecs = @sel_vecs.realloc(@selected_cap)
+      end
+      c_len = max_m + 1
+      if c_len > @pruned_cap
+        @pruned_cap = c_len + 4
+        @pruned_buf = @pruned_buf.realloc(@pruned_cap)
+      end
+
+      vec_buf = @vec_buf
+      dim = @dim
+      last = cptr[max_m]
+      last_vec = vec_buf + last.node.to_i64 * dim
+      sel_buf = @selected_buf
+      sel_vecs = @sel_vecs
+      pruned = @pruned_buf
+      sel_len = 0
+      plen = 0
+
+      if @metric.cosine?
+        last_min_dot = 1.0_f32 - last.dist
+        # c[0] is always selected; check immediately if c[0] prunes `last`!
+        c0 = cptr[0]
+        c0_vec = vec_buf + c0.node.to_i64 * dim
+        return true if VectorDistance.dot_product_f32_ptr(last_vec, c0_vec, dim) > last_min_dot
+        sel_buf[0] = c0
+        sel_vecs[0] = c0_vec
+        sel_len = 1
+
+        ci = 1
+        while ci < max_m
+          cand = cptr[ci]
+          ci += 1
+          min_dot = 1.0_f32 - cand.dist
+          cand_vec = vec_buf + cand.node.to_i64 * dim
+
+          good = true
+          si = 0
+          slimit4 = sel_len & ~3
+          while si < slimit4
+            s0, s1, s2, s3 = VectorDistance.dot_product_f32_ptr_x4(
+              cand_vec, sel_vecs[si], sel_vecs[si + 1], sel_vecs[si + 2], sel_vecs[si + 3], dim
+            )
+            if s0 > min_dot || s1 > min_dot || s2 > min_dot || s3 > min_dot
+              good = false
+              break
+            end
+            si += 4
+          end
+          if good
+            while si < sel_len
+              if VectorDistance.dot_product_f32_ptr(cand_vec, sel_vecs[si], dim) > min_dot
+                good = false
+                break
+              end
+              si += 1
+            end
+          end
+
+          if good
+            return true if VectorDistance.dot_product_f32_ptr(last_vec, cand_vec, dim) > last_min_dot
+            sel_buf[sel_len] = cand
+            sel_vecs[sel_len] = cand_vec
+            sel_len += 1
+          else
+            pruned[plen] = cand
+            plen += 1
+          end
+        end
+
+        # If we reached here, NO selected element pruned `last`!
+        return true if sel_len >= max_m
+        # `last` is good (unpruned by every element in `selected`), so keep `last` and drop `pruned[plen - 1]`.
+        sel_buf[sel_len] = last
+        sel_len += 1
+        pi = 0
+        while sel_len < max_m && pi < plen
+          sel_buf[sel_len] = pruned[pi]
+          sel_len += 1
+          pi += 1
+        end
+        @selected_len = sel_len
+        false
+      elsif @metric.l2?
+        last_dist = last.dist
+        c0 = cptr[0]
+        c0_vec = vec_buf + c0.node.to_i64 * dim
+        return true if VectorDistance.l2_squared_f32_ptr(last_vec, c0_vec, dim) < last_dist
+        sel_buf[0] = c0
+        sel_vecs[0] = c0_vec
+        sel_len = 1
+
+        ci = 1
+        while ci < max_m
+          cand = cptr[ci]
+          ci += 1
+          cand_dist = cand.dist
+          cand_vec = vec_buf + cand.node.to_i64 * dim
+
+          good = true
+          si = 0
+          slimit4 = sel_len & ~3
+          while si < slimit4
+            d0, d1, d2, d3 = VectorDistance.l2_squared_f32_ptr_x4(
+              cand_vec, sel_vecs[si], sel_vecs[si + 1], sel_vecs[si + 2], sel_vecs[si + 3], dim
+            )
+            if d0 < cand_dist || d1 < cand_dist || d2 < cand_dist || d3 < cand_dist
+              good = false
+              break
+            end
+            si += 4
+          end
+          if good
+            while si < sel_len
+              if VectorDistance.l2_squared_f32_ptr(cand_vec, sel_vecs[si], dim) < cand_dist
+                good = false
+                break
+              end
+              si += 1
+            end
+          end
+
+          if good
+            return true if VectorDistance.l2_squared_f32_ptr(last_vec, cand_vec, dim) < last_dist
+            sel_buf[sel_len] = cand
+            sel_vecs[sel_len] = cand_vec
+            sel_len += 1
+          else
+            pruned[plen] = cand
+            plen += 1
+          end
+        end
+
+        return true if sel_len >= max_m
+        sel_buf[sel_len] = last
+        sel_len += 1
+        pi = 0
+        while sel_len < max_m && pi < plen
+          sel_buf[sel_len] = pruned[pi]
+          sel_len += 1
+          pi += 1
+        end
+        @selected_len = sel_len
+        false
+      else # DotProduct
+        last_min_dot = -last.dist
+        c0 = cptr[0]
+        c0_vec = vec_buf + c0.node.to_i64 * dim
+        return true if VectorDistance.dot_product_f32_ptr(last_vec, c0_vec, dim) > last_min_dot
+        sel_buf[0] = c0
+        sel_vecs[0] = c0_vec
+        sel_len = 1
+
+        ci = 1
+        while ci < max_m
+          cand = cptr[ci]
+          ci += 1
+          min_dot = -cand.dist
+          cand_vec = vec_buf + cand.node.to_i64 * dim
+
+          good = true
+          si = 0
+          slimit4 = sel_len & ~3
+          while si < slimit4
+            s0, s1, s2, s3 = VectorDistance.dot_product_f32_ptr_x4(
+              cand_vec, sel_vecs[si], sel_vecs[si + 1], sel_vecs[si + 2], sel_vecs[si + 3], dim
+            )
+            if s0 > min_dot || s1 > min_dot || s2 > min_dot || s3 > min_dot
+              good = false
+              break
+            end
+            si += 4
+          end
+          if good
+            while si < sel_len
+              if VectorDistance.dot_product_f32_ptr(cand_vec, sel_vecs[si], dim) > min_dot
+                good = false
+                break
+              end
+              si += 1
+            end
+          end
+
+          if good
+            return true if VectorDistance.dot_product_f32_ptr(last_vec, cand_vec, dim) > last_min_dot
+            sel_buf[sel_len] = cand
+            sel_vecs[sel_len] = cand_vec
+            sel_len += 1
+          else
+            pruned[plen] = cand
+            plen += 1
+          end
+        end
+
+        return true if sel_len >= max_m
+        sel_buf[sel_len] = last
+        sel_len += 1
+        pi = 0
+        while sel_len < max_m && pi < plen
+          sel_buf[sel_len] = pruned[pi]
+          sel_len += 1
+          pi += 1
+        end
+        @selected_len = sel_len
+        false
+      end
+    end
+
     private def shrink_upper_neighbors(node : Int32, neighbors : Array(Int32), max_m : Int32) : Array(Int32)
-      buf = @shrink_buf
-      buf.clear
       vec_buf = @vec_buf
       dim = @dim
       node_vec = vec_buf + node.to_i64 * dim
       nptr = neighbors.to_unsafe
       ncnt = neighbors.size
+      if ncnt > @shrink_cap
+        @shrink_cap = ncnt + 4
+        @shrink_buf = @shrink_buf.realloc(@shrink_cap)
+      end
+      buf = @shrink_buf
 
       i = 0
       while i < ncnt
         nb = nptr[i]
-        buf << Candidate.new(distance_ptrs(node_vec, vec_buf + nb.to_i64 * dim, dim), nb)
+        buf[i] = Candidate.new(distance_ptrs(node_vec, vec_buf + nb.to_i64 * dim, dim), nb)
         i += 1
       end
 
-      insertion_sort_candidates(buf)
-      select_neighbors_heuristic_into(Slice.new(buf.to_unsafe, buf.size), max_m, @selected_buf)
-      Array(Int32).new(@selected_buf.size) { |idx| @selected_buf.to_unsafe[idx].node }
+      insertion_sort_candidates(buf, ncnt)
+      select_neighbors_heuristic_into(Slice.new(buf, ncnt), max_m)
+      sel_ptr = @selected_buf
+      Array(Int32).new(@selected_len) { |idx| sel_ptr[idx].node }
     end
 
     @[AlwaysInline]
-    private def insertion_sort_candidates(arr : Array(Candidate)) : Nil
-      ptr = arr.to_unsafe
-      n = arr.size
+    private def insertion_sort_candidates(ptr : Pointer(Candidate), n : Int32) : Nil
       i = 1
       while i < n
         key = ptr[i]
