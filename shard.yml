@@ -1,0 +1,19 @@
+name: hnsw
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Pure-Crystal multi-layer Hierarchical Navigable Small World (HNSW) approximate
+  nearest-neighbor vector index with Algorithm 4 neighbor diversification, pooled
+  per-call search scratch, predicate filtering, soft-tombstone deletion & compaction,
+  CRC32-verified binary persistence, and thread-safe parallel reads.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  vector-distance:
+    github: algo-cr/vector-distance
+    branch: main
