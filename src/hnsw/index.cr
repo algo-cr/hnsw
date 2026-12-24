@@ -9,12 +9,58 @@ module Hnsw
   # Supports `Cosine`, `L2`, `DotProduct` (`InnerProduct`), `L1` (`Manhattan`),
   # `Hamming`, and `Chebyshev` metrics via `VectorDistance`, Algorithm 4 neighbor
   # diversification with `keepPrunedConnections`, deterministic RNG seeding,
-  # concurrent multi-fiber parallel reads with pooled per-call `SearchScratch`,
-  # predicate filtering, soft-tombstone deletions with entry-point repair &
+  # concurrent multi-fiber parallel reads with pooled per-call scratch state,
+  # predicate filtering, soft-tombstone deletions with entry-point repair and
   # `#compact!`, and CRC32-verified binary persistence (`#save` / `.load` /
   # `#to_bytes` / `.from_bytes`).
+  #
+  # ### Distance Semantics
+  #
+  # All search results are returned as `{id, distance}` tuples sorted in
+  # ascending distance order (smaller is closer):
+  #
+  # - `Metric::Cosine`: `1.0 - cosine_similarity`, clamped to `0.0..2.0`
+  #   (vectors are unit-normalized on insertion and query; zero-norm vectors
+  #   have distance `1.0`).
+  # - `Metric::L2`: Euclidean distance (`sqrt(sum((a[i] - b[i])^2))`).
+  # - `Metric::DotProduct` (`Metric::InnerProduct`): negated dot product
+  #   (`-dot(a, b)`), so larger dot products sort first.
+  # - `Metric::L1` (`Metric::Manhattan`): sum of absolute element differences.
+  # - `Metric::Hamming`: count of coordinates where `a[i] != b[i]`.
+  # - `Metric::Chebyshev`: maximum absolute element difference.
+  #
+  # ### Thread Safety
+  #
+  # Read operations (`#search`, `#size`, `#total_nodes`, `#empty?`, `#contains?`,
+  # `#to_bytes`, `#save`) acquire a shared `Sync::RWLock` read lock and can run
+  # concurrently across fibers and threads (including `-Dexecution_context`).
+  # Mutating operations (`#add`, `#delete`, `#compact!`) acquire an exclusive
+  # write lock.
+  #
+  # ```
+  # require "hnsw"
+  #
+  # index = Hnsw::Index.new(
+  #   metric: Hnsw::Metric::L2,
+  #   m: 16,
+  #   ef_construction: 100,
+  #   ef_search: 50,
+  #   seed: 42_u64,
+  # )
+  #
+  # index.add(10_i64, [0.0_f32, 0.0_f32])
+  # index.add(20_i64, [3.0_f32, 4.0_f32])
+  # index.add(30_i64, [0.5_f32, 0.5_f32])
+  #
+  # hits = index.search([0.0_f32, 0.0_f32], k: 2)
+  # hits.map(&.[0]) # => [10, 30]
+  # ```
   class Index
-    MAGIC   = Bytes[86, 72, 78, 83] # "VHNS"
+    # Four-byte ASCII magic header (`"VHNS"`) written at the beginning of every
+    # serialized `Hnsw::Index` binary payload.
+    MAGIC = Bytes[86, 72, 78, 83] # "VHNS"
+
+    # Binary serialization format version checked by `.from_bytes` and `.load`.
     VERSION = 1_u16
 
     private struct Candidate
@@ -297,11 +343,25 @@ module Hnsw
       end
     end
 
+    # Distance metric used for graph construction and search.
     getter metric : VectorDistance::Metric
+
+    # Maximum number of bidirectional links per node on upper layers (`level >= 1`).
     getter m : Int32
+
+    # Maximum number of links per node on the base layer (`level == 0`), equal to `2 * m`.
     getter m_max0 : Int32
+
+    # Dynamic candidate beam width used while inserting vectors into the graph.
     getter ef_construction : Int32
+
+    # Default dynamic candidate beam width used by `#search` when no per-call
+    # `ef` override is supplied. Increasing `ef_search` improves recall at the
+    # cost of higher query latency.
     property ef_search : Int32
+
+    # Fixed dimensionality of vectors stored in this index, or `nil` before the
+    # first vector has been inserted.
     getter dimension : Int32?
 
     @lock = Sync::RWLock.new
@@ -340,6 +400,29 @@ module Hnsw
     @entry_point : Int32 = -1
     @max_level : Int32 = -1
 
+    # Creates a new empty `Hnsw::Index`.
+    #
+    # - `metric`: Distance metric used to compare vectors (defaults to `Metric::Cosine`).
+    # - `m`: Maximum outgoing links per node on upper layers (`>= 2`, default `16`).
+    #   Base layer links are capped at `m_max0 = 2 * m`. Higher values increase
+    #   recall and memory usage.
+    # - `ef_construction`: Candidate beam width during `#add` (`>= 1`, default `100`).
+    #   Higher values build a more accurate graph at slower insertion throughput.
+    # - `ef_search`: Default candidate beam width during `#search` (`>= 1`, default `50`).
+    # - `seed`: Seed for the internal `Random::PCG32` generator controlling
+    #   probabilistic layer assignment, making index builds deterministic.
+    #
+    # Raises `ArgumentError` if `m < 2`, `ef_construction < 1`, or `ef_search < 1`.
+    #
+    # ```
+    # index = Hnsw::Index.new(
+    #   metric: Hnsw::Metric::Cosine,
+    #   m: 16,
+    #   ef_construction: 120,
+    #   ef_search: 64,
+    #   seed: 42_u64,
+    # )
+    # ```
     def initialize(
       @metric : VectorDistance::Metric = VectorDistance::Metric::Cosine,
       @m : Int32 = 16,
@@ -374,25 +457,43 @@ module Hnsw
       @shrink_buf = Pointer(Candidate).malloc(@shrink_cap)
     end
 
-    # Number of active (non-deleted) vectors currently indexed.
+    # Returns the number of active (non-deleted) vectors currently indexed.
     def size : Int32
       @lock.read { @live_count }
     end
 
-    # Total number of internal graph nodes (active + tombstoned).
+    # Returns the total number of internal graph nodes, including both active
+    # vectors and soft-deleted tombstones. Calling `#compact!` reclaims
+    # tombstoned nodes so `total_nodes == size`.
     def total_nodes : Int32
       @lock.read { @node_ids.size }
     end
 
+    # Returns `true` if the index contains no active vectors (`#size == 0`).
     def empty? : Bool
       size == 0
     end
 
+    # Returns `true` if an active (non-deleted) vector is currently stored under `id`.
     def contains?(id : Int64) : Bool
       @lock.read { @id_to_node.has_key?(id) }
     end
 
-    # Inserts (or replaces) a vector under `id`. Validates finiteness (rejects NaN/Inf).
+    # Inserts `vector` under `id`, or replaces the existing vector if `id` is
+    # already present (soft-tombstoning the previous node).
+    #
+    # The first inserted vector locks `#dimension` for all subsequent `#add` and
+    # `#search` calls. Accepts either an `Array(Float32)` or a `Slice(Float32)`.
+    #
+    # Raises `ArgumentError` if `vector` is empty, contains non-finite values
+    # (`NaN`, `±Infinity`), or does not match `#dimension`.
+    #
+    # ```
+    # index = Hnsw::Index.new(metric: Hnsw::Metric::Cosine)
+    # index.add(1_i64, [1.0_f32, 0.0_f32, 0.0_f32])
+    # index.add(2_i64, Slice[0.0_f32, 1.0_f32, 0.0_f32])
+    # index.size # => 2
+    # ```
     def add(id : Int64, vector : Array(Float32) | Slice(Float32)) : Nil
       src_ptr = vector.to_unsafe
       src_len = vector.size
@@ -404,8 +505,12 @@ module Hnsw
       end
     end
 
-    # Soft-deletes `id` via tombstone exclusion and repairs `@entry_point` if deleted.
-    # Returns `true` if `id` existed and was removed, `false` otherwise.
+    # Soft-deletes the vector stored under `id` by marking its internal node as
+    # a tombstone, repairing the graph entry point if the entry node was deleted.
+    #
+    # Returns `true` if `id` existed and was removed, or `false` if `id` was not
+    # present. Tombstoned nodes are omitted from `#search` results and reclaimed
+    # when `#compact!` is called.
     def delete(id : Int64) : Bool
       @lock.write do
         node = @id_to_node.delete(id)
@@ -423,6 +528,18 @@ module Hnsw
 
     # Rebuilds the HNSW graph cleanly in-place from all active (non-deleted)
     # vectors, reclaiming all tombstone nodes and restoring optimal connectivity.
+    #
+    # This is a no-op if no nodes have been soft-deleted (`#size == #total_nodes`).
+    #
+    # ```
+    # index = Hnsw::Index.new(metric: Hnsw::Metric::L2)
+    # index.add(1_i64, [1.0_f32, 0.0_f32])
+    # index.add(2_i64, [0.0_f32, 1.0_f32])
+    # index.delete(1_i64)
+    # index.total_nodes # => 2
+    # index.compact!
+    # index.total_nodes # => 1
+    # ```
     def compact! : Nil
       @lock.write do
         return if @live_count == @node_ids.size
@@ -451,9 +568,25 @@ module Hnsw
       end
     end
 
-    # Searches for the top-`k` nearest active neighbors to `query`, returning
-    # `{id, distance}` tuples sorted ascending by distance.
-    # Thread-safe for concurrent parallel reads.
+    # Searches for up to `k` nearest active neighbors to `query`, returning
+    # `{id, distance}` tuples sorted in ascending distance order.
+    #
+    # - `query`: Query vector as an `Array(Float32)` or `Slice(Float32)`.
+    # - `k`: Maximum number of nearest neighbors to return (returns `[]` when `k <= 0`
+    #   or the index is empty).
+    # - `ef`: Optional per-query candidate beam width overriding `#ef_search`
+    #   (clamped to at least `min(k, size)`).
+    #
+    # Thread-safe for concurrent parallel reads. Raises `ArgumentError` if
+    # `query` contains non-finite values (`NaN`, `±Infinity`) or if its length
+    # does not match `#dimension` on a non-empty index.
+    #
+    # ```
+    # hits = index.search([1.0_f32, 0.0_f32, 0.0_f32], k: 5, ef: 64)
+    # hits.each do |id, distance|
+    #   puts "#{id}: #{distance}"
+    # end
+    # ```
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
@@ -518,9 +651,21 @@ module Hnsw
       end
     end
 
-    # Predicate-filtered nearest-neighbor search: traverses the full HNSW graph
-    # so connectivity is never broken by selective filters, while keeping only
-    # active nodes where `filter.call(id)` returns `true` in the top-`ef` beam.
+    # Predicate-filtered nearest-neighbor search returning up to `k` `{id, distance}`
+    # tuples sorted in ascending distance order.
+    #
+    # Traverses the full HNSW graph (using both matching and non-matching nodes
+    # as intermediate hops) so connectivity is never broken by selective filters,
+    # while keeping only active nodes for which `filter` returns `true` in the
+    # top-`ef` result beam.
+    #
+    # Thread-safe for concurrent parallel reads. Raises `ArgumentError` if
+    # `query` contains non-finite values (`NaN`, `±Infinity`) or if its length
+    # does not match `#dimension` on a non-empty index.
+    #
+    # ```
+    # even_hits = index.search([1.0_f32, 0.0_f32, 0.0_f32], k: 5) { |id| id.even? }
+    # ```
     def search(
       query : Array(Float32) | Slice(Float32),
       k : Int32,
@@ -578,38 +723,65 @@ module Hnsw
       end
     end
 
-    # ------------------------------------------------------------------
-    # Binary Persistence (`save` / `load` / `to_bytes` / `from_bytes`)
-    # with Magic Header + IEEE CRC32
-    # ------------------------------------------------------------------
-
-    # Serializes this HNSW index deterministically to a `Bytes` buffer with a trailing IEEE CRC32 checksum.
+    # Serializes this index deterministically to a `Bytes` buffer with a `"VHNS"`
+    # magic header (`MAGIC`), format version (`VERSION`), full graph state, and
+    # trailing little-endian IEEE CRC32 checksum.
+    #
+    # Thread-safe (acquires a shared read lock).
+    #
+    # ```
+    # bytes = index.to_bytes
+    # restored = Hnsw::Index.from_bytes(bytes)
+    # ```
     def to_bytes : Bytes
       @lock.read { to_bytes_unlocked }
     end
 
-    # Serializes this HNSW index deterministically to `io` with a trailing IEEE CRC32 checksum.
+    # Serializes this index deterministically to `io` with a `"VHNS"` magic
+    # header and trailing little-endian IEEE CRC32 checksum.
     def save(io : IO) : Nil
       bytes = @lock.read { to_bytes_unlocked }
       io.write(bytes)
     end
 
-    # Serializes this HNSW index to the file at `path`.
+    # Serializes this index to the file at `path` (creating or overwriting it).
     def save(path : String) : Nil
       File.open(path, "wb") { |f| save(f) }
     end
 
-    # Loads an `Hnsw::Index` from binary `io`, validating magic header, version, bounds, and CRC32.
+    # Loads an `Hnsw::Index` from binary `io`, validating the magic header,
+    # format version, structural bounds, vector finiteness, and trailing IEEE
+    # CRC32 checksum.
+    #
+    # Raises `Hnsw::Error` (`VectorDistance::Error`) if the payload is truncated,
+    # corrupted, or uses an unsupported version or unknown metric.
     def self.load(io : IO) : Index
       raw = io.getb_to_end
       from_bytes(raw)
     end
 
     # Loads an `Hnsw::Index` from the file at `path`.
+    #
+    # Raises `Hnsw::Error` (`VectorDistance::Error`) if the file contents fail
+    # header, bounds, finiteness, or CRC32 validation.
     def self.load(path : String) : Index
       File.open(path, "rb") { |f| load(f) }
     end
 
+    # Deserializes an `Hnsw::Index` from a `Bytes` buffer previously created by
+    # `#to_bytes` or `#save`.
+    #
+    # Validates the `"VHNS"` magic header (`MAGIC`), format version (`VERSION`),
+    # header parameters, vector finiteness, adjacency bounds, and trailing IEEE
+    # CRC32 checksum.
+    #
+    # Raises `Hnsw::Error` (`VectorDistance::Error`) if validation fails.
+    #
+    # ```
+    # bytes = index.to_bytes
+    # restored = Hnsw::Index.from_bytes(bytes)
+    # restored.size == index.size # => true
+    # ```
     def self.from_bytes(bytes : Bytes) : Index
       raise VectorDistance::Error.new("Hnsw::Index binary payload too short (#{bytes.size} bytes)") if bytes.size < 48
       body_len = bytes.size - 4
@@ -715,6 +887,7 @@ module Hnsw
       io.to_slice
     end
 
+    # :nodoc:
     protected def restore_from_reader(
       bytes : Bytes,
       pos : Int32,
@@ -812,10 +985,6 @@ module Hnsw
         end
       end
     end
-
-    # ------------------------------------------------------------------
-    # Internal Graph Construction & Search
-    # ------------------------------------------------------------------
 
     @[AlwaysInline]
     private def acquire_scratch : {SearchScratch, Int32}
