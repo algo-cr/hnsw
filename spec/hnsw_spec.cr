@@ -2,7 +2,7 @@ require "./spec_helper"
 
 describe Hnsw::Index do
   it "exposes module constants and aliases cleanly" do
-    Hnsw::VERSION.should eq("0.1.0")
+    Hnsw::VERSION.should eq("1.0.0")
     (Hnsw::Error == VectorDistance::Error).should be_true
     (Hnsw::Metric == VectorDistance::Metric).should be_true
     (Hnsw::HnswIndex == Hnsw::Index).should be_true
