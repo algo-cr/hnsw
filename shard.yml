@@ -1,6 +1,5 @@
 name: hnsw
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -9,6 +8,10 @@ description: |
   nearest-neighbor vector index with Algorithm 4 neighbor diversification, pooled
   per-call search scratch, predicate filtering, soft-tombstone deletion & compaction,
   CRC32-verified binary persistence, and thread-safe parallel reads.
+
+homepage: https://github.com/algo-cr/hnsw
+repository: https://github.com/algo-cr/hnsw
+documentation: https://algo-cr.github.io/hnsw
 
 crystal: '>= 1.22.0'
 license: MIT

@@ -46,7 +46,7 @@ require "./hnsw/index"
 # ```
 module Hnsw
   # Current semantic version of the `hnsw` shard.
-  VERSION = "0.1.0"
+  VERSION = "1.0.0"
 
   # Exception raised when loading corrupted, truncated, or invalid serialized
   # index payloads. Aliases `VectorDistance::Error`.
