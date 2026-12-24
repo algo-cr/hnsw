@@ -27,7 +27,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   hnsw:
     github: algo-cr/hnsw
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.
